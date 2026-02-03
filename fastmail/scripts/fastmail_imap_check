@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""List unread emails via Fastmail IMAP.
+
+Usage:
+  fastmail_imap_check [--since DAYS] [--limit N] [--json]
+
+Reads credentials from ~/.config/fastmail/credentials.json
+"""
+
+import argparse
+import imaplib
+import json
+import os
+from email.header import decode_header
+from email.utils import parseaddr
+from pathlib import Path
+
+
+def _load_creds():
+    p = Path.home() / ".config" / "fastmail" / "credentials.json"
+    return json.loads(p.read_text())
+
+
+def _decode_mime_words(s: str) -> str:
+    parts = []
+    for frag, enc in decode_header(s):
+        if isinstance(frag, bytes):
+            parts.append(frag.decode(enc or "utf-8", errors="replace"))
+        else:
+            parts.append(frag)
+    return "".join(parts)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--since", type=int, default=14)
+    ap.add_argument("--limit", type=int, default=20)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    c = _load_creds()
+    host = c.get("imap_host", "imap.fastmail.com")
+    port = int(c.get("imap_port", 993))
+    user = c["email"]
+    pw = c["app_password"]
+
+    m = imaplib.IMAP4_SSL(host, port)
+    m.login(user, pw)
+    m.select("INBOX")
+
+    # UNSEEN only (simple + fast)
+    typ, data = m.search(None, "UNSEEN")
+    if typ != "OK":
+        raise SystemExit("IMAP search failed")
+
+    ids = data[0].split()
+    ids = ids[-args.limit :]
+
+    out = []
+    for mid in reversed(ids):
+        typ, msg_data = m.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+        if typ != "OK":
+            continue
+        raw = msg_data[0][1].decode("utf-8", errors="replace")
+        # crude header parse
+        headers = {}
+        for line in raw.splitlines():
+            if not line.strip() or ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+
+        name, addr = parseaddr(headers.get("from", ""))
+        out.append(
+            {
+                "id": mid.decode(),
+                "from": _decode_mime_words(name) or addr,
+                "from_email": addr,
+                "subject": _decode_mime_words(headers.get("subject", "")),
+                "date": headers.get("date"),
+                "message_id": headers.get("message-id"),
+            }
+        )
+
+    m.logout()
+
+    if args.json:
+        print(json.dumps({"success": True, "unread": out}, ensure_ascii=False))
+    else:
+        if not out:
+            print("No unread messages.")
+            return
+        for i, item in enumerate(out, 1):
+            print(f"{i}. {item['from']} — {item['subject']}")
+
+
+if __name__ == "__main__":
+    main()

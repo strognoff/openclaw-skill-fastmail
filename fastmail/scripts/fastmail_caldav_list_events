@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""List events from a Fastmail CalDAV calendar for a date range.
+
+Usage:
+  fastmail_caldav_list_events --calendar "Work" --date 2026-02-03 [--tz Europe/London] [--json]
+
+Notes:
+- Uses CalDAV REPORT (calendar-query) to fetch VEVENTs overlapping the day.
+- Requires ~/.config/fastmail/credentials.json with caldav_url set to https://caldav.fastmail.com/dav/
+"""
+
+import argparse
+import base64
+import datetime as dt
+import json
+import re
+import urllib.request
+from urllib.parse import urljoin
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+NS = {
+    "d": "DAV:",
+    "c": "urn:ietf:params:xml:ns:caldav",
+}
+
+
+def _load_creds():
+    p = Path.home() / ".config" / "fastmail" / "credentials.json"
+    return json.loads(p.read_text())
+
+
+def _basic_auth_header(user: str, pw: str) -> str:
+    token = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
+
+
+def _request(method: str, url: str, headers=None, body: bytes | None = None):
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, r.getheaders(), r.read()
+
+
+def _propfind(url: str, auth: str, depth: str, xml_body: str):
+    headers = {
+        "Authorization": auth,
+        "Depth": depth,
+        "Content-Type": "application/xml; charset=utf-8",
+    }
+    status, _, data = _request("PROPFIND", url, headers=headers, body=xml_body.encode("utf-8"))
+    if status not in (207, 200):
+        raise RuntimeError(f"PROPFIND failed ({status})")
+    return ET.fromstring(data)
+
+
+def _discover_home_and_calendars(caldav_url: str, auth: str):
+    # current-user-principal
+    body = """<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal /></d:prop></d:propfind>"""
+    r1 = _propfind(caldav_url, auth, "0", body)
+    principal = None
+    for resp in r1.findall("d:response", NS):
+        href = resp.find("d:propstat/d:prop/d:current-user-principal/d:href", NS)
+        if href is not None and href.text:
+            principal = href.text
+            break
+    if not principal:
+        raise RuntimeError("Could not discover current-user-principal")
+
+    principal_url = principal if principal.startswith("http") else urljoin(caldav_url, principal)
+
+    # calendar-home-set
+    body = """<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set /></d:prop></d:propfind>"""
+    r2 = _propfind(principal_url, auth, "0", body)
+    home = None
+    for resp in r2.findall("d:response", NS):
+        href = resp.find("d:propstat/d:prop/c:calendar-home-set/d:href", NS)
+        if href is not None and href.text:
+            home = href.text
+            break
+    if not home:
+        raise RuntimeError("Could not discover calendar-home-set")
+
+    home_url = home if home.startswith("http") else urljoin(caldav_url, home)
+
+    # list calendars
+    body = """<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <d:displayname />
+    <d:resourcetype />
+  </d:prop>
+</d:propfind>"""
+    r3 = _propfind(home_url, auth, "1", body)
+
+    cals = []
+    for resp in r3.findall("d:response", NS):
+        href = resp.find("d:href", NS)
+        rtype = resp.find("d:propstat/d:prop/d:resourcetype", NS)
+        dname = resp.find("d:propstat/d:prop/d:displayname", NS)
+        if href is None or rtype is None:
+            continue
+        is_cal = rtype.find("c:calendar", NS) is not None
+        if not is_cal:
+            continue
+        cal_href = href.text
+        if not cal_href:
+            continue
+        cal_url = cal_href if cal_href.startswith("http") else urljoin(caldav_url, cal_href)
+        cals.append({
+            "name": (dname.text.strip() if dname is not None and dname.text else None),
+            "url": cal_url,
+        })
+    return home_url, cals
+
+
+def _fmt_utc(d: dt.datetime) -> str:
+    return d.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _calendar_query(calendar_url: str, auth: str, start_utc: dt.datetime, end_utc: dt.datetime):
+    # REPORT calendar-query
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <d:getetag />
+    <c:calendar-data>
+      <c:expand start="{_fmt_utc(start_utc)}" end="{_fmt_utc(end_utc)}" />
+    </c:calendar-data>
+  </d:prop>
+  <c:filter>
+    <c:comp-filter name="VCALENDAR">
+      <c:comp-filter name="VEVENT">
+        <c:time-range start="{_fmt_utc(start_utc)}" end="{_fmt_utc(end_utc)}" />
+      </c:comp-filter>
+    </c:comp-filter>
+  </c:filter>
+</c:calendar-query>"""
+    headers = {
+        "Authorization": auth,
+        "Depth": "1",
+        "Content-Type": "application/xml; charset=utf-8",
+    }
+    status, _, data = _request("REPORT", calendar_url, headers=headers, body=xml.encode("utf-8"))
+    if status not in (207, 200):
+        raise RuntimeError(f"REPORT failed ({status})")
+    return ET.fromstring(data)
+
+
+def _unfold_ics(ics: str) -> str:
+    # RFC5545 line unfolding: lines starting with space/tab continue previous line
+    return re.sub(r"\r?\n[ \t]", "", ics)
+
+
+def _pick_prop_line(block: str, key: str):
+    # returns (params_str, value) for the first matching line
+    m = re.search(rf"^{key}([^:]*)?:(.+)$", block, flags=re.MULTILINE)
+    if not m:
+        return None, None
+    return (m.group(1) or ""), m.group(2).strip()
+
+
+def _get_tzid(params: str | None) -> str | None:
+    # params like ;TZID=Europe/London;VALUE=DATE
+    if not params:
+        return None
+    m = re.search(r";TZID=([^;:]+)", params)
+    return m.group(1) if m else None
+
+
+def _parse_dt(value: str, tzid: str | None, default_tz: ZoneInfo):
+    # Returns either date (all-day) or aware datetime
+    if not value:
+        return None
+
+    # DATE (YYYYMMDD)
+    if re.fullmatch(r"\d{8}", value):
+        y, m, d = int(value[0:4]), int(value[4:6]), int(value[6:8])
+        return dt.date(y, m, d)
+
+    # DATE-TIME
+    # Examples: 20260203T150000Z, 20260203T150000
+    if value.endswith("Z"):
+        x = dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+        return x.astimezone(default_tz)
+
+    x = dt.datetime.strptime(value, "%Y%m%dT%H%M%S")
+    if tzid:
+        try:
+            tz = ZoneInfo(tzid)
+            return x.replace(tzinfo=tz).astimezone(default_tz)
+        except Exception:
+            # fallback: treat as local
+            return x.replace(tzinfo=default_tz)
+
+    # floating time: treat as local London time
+    return x.replace(tzinfo=default_tz)
+
+
+def _extract_urls(*texts: str | None) -> list[str]:
+    urls: list[str] = []
+    for t in texts:
+        if not t:
+            continue
+        for m in re.finditer(r"https?://[^\s>]+", t):
+            u = m.group(0).rstrip(")].,;\"")
+            if u not in urls:
+                urls.append(u)
+    return urls
+
+
+def _parse_ics_summary_and_times(ics: str, default_tz: ZoneInfo):
+    # Prefer parsing inside VEVENT to avoid grabbing VTIMEZONE DTSTART etc.
+    ics = _unfold_ics(ics)
+    m = re.search(r"BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT", ics, flags=re.DOTALL)
+    block = m.group(1) if m else ics
+
+    _, summary = _pick_prop_line(block, "SUMMARY")
+    _, uid = _pick_prop_line(block, "UID")
+    _, location = _pick_prop_line(block, "LOCATION")
+    _, description = _pick_prop_line(block, "DESCRIPTION")
+    _, url = _pick_prop_line(block, "URL")
+
+    p_s, v_s = _pick_prop_line(block, "DTSTART")
+    p_e, v_e = _pick_prop_line(block, "DTEND")
+    tzid_s = _get_tzid(p_s)
+    tzid_e = _get_tzid(p_e)
+
+    dtstart = _parse_dt(v_s, tzid_s, default_tz)
+    dtend = _parse_dt(v_e, tzid_e, default_tz)
+
+    links = _extract_urls(location, description, url)
+    return {
+        "uid": uid,
+        "summary": summary,
+        "dtstart": dtstart,
+        "dtend": dtend,
+        "location": location,
+        "url": url,
+        "links": links[:5],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--calendar", required=True, help="Display name, e.g. Work")
+    ap.add_argument("--date", required=True, help="YYYY-MM-DD")
+    ap.add_argument("--tz", default="Europe/London")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    tz = ZoneInfo(args.tz)
+
+    c = _load_creds()
+    user = c["email"]
+    pw = c["app_password"]
+    caldav_url = c.get("caldav_url", "https://caldav.fastmail.com/dav/")
+
+    # Treat the requested date as a day in the requested timezone.
+    day = dt.date.fromisoformat(args.date)
+    start_local = dt.datetime(day.year, day.month, day.day, 0, 0, tzinfo=tz)
+    end_local = start_local + dt.timedelta(days=1)
+
+    # Query with a UTC time-range
+    start = start_local.astimezone(dt.timezone.utc)
+    end = end_local.astimezone(dt.timezone.utc)
+
+    auth = _basic_auth_header(user, pw)
+    _, cals = _discover_home_and_calendars(caldav_url, auth)
+
+    target = None
+    for cal in cals:
+        if (cal.get("name") or "").strip().lower() == args.calendar.strip().lower():
+            target = cal
+            break
+
+    if not target:
+        raise SystemExit(f"Calendar not found: {args.calendar}. Available: {[x.get('name') for x in cals]}")
+
+    root = _calendar_query(target["url"], auth, start, end)
+
+    events = []
+    for resp in root.findall("d:response", NS):
+        href = resp.find("d:href", NS)
+        cdata = resp.find("d:propstat/d:prop/c:calendar-data", NS)
+        if cdata is None or cdata.text is None:
+            continue
+        item = _parse_ics_summary_and_times(cdata.text, tz)
+        item["href"] = href.text if href is not None else None
+        events.append(item)
+
+    # Filter client-side to the requested day (some servers may return extra items)
+    day_events = []
+    for e in events:
+        ds = e.get("dtstart")
+        de = e.get("dtend")
+        if ds is None:
+            continue
+
+        # All-day event (date)
+        if isinstance(ds, dt.date) and not isinstance(ds, dt.datetime):
+            if isinstance(de, dt.date) and not isinstance(de, dt.datetime):
+                if ds <= day < de:
+                    day_events.append(e)
+            continue
+
+        # Timed event (datetime in London time)
+        if isinstance(ds, dt.datetime):
+            if ds.date() == day:
+                day_events.append(e)
+            else:
+                # include if it spans into the day
+                if isinstance(de, dt.datetime) and ds.date() < day <= de.date():
+                    day_events.append(e)
+
+    def sort_key(e):
+        ds = e.get("dtstart")
+        if isinstance(ds, dt.datetime):
+            return ds
+        if isinstance(ds, dt.date):
+            return dt.datetime.combine(ds, dt.time.min).replace(tzinfo=tz)
+        return dt.datetime.max.replace(tzinfo=tz)
+
+    day_events.sort(key=sort_key)
+
+    # Flag overlaps among timed events (double-booked slots)
+    timed = [e for e in day_events if isinstance(e.get("dtstart"), dt.datetime)]
+    timed.sort(key=lambda e: e["dtstart"])
+
+    conflict_uids = set()
+    for i in range(len(timed) - 1):
+        a = timed[i]
+        b = timed[i + 1]
+        a_end = a.get("dtend")
+        b_start = b.get("dtstart")
+        if isinstance(a_end, dt.datetime) and isinstance(b_start, dt.datetime) and a_end > b_start:
+            if a.get("uid"):
+                conflict_uids.add(a["uid"])
+            if b.get("uid"):
+                conflict_uids.add(b["uid"])
+
+    for e in day_events:
+        e["double_booked"] = bool(e.get("uid") and e["uid"] in conflict_uids)
+
+    if args.json:
+        def ser(x):
+            if isinstance(x, dt.datetime):
+                return x.isoformat()
+            if isinstance(x, dt.date):
+                return x.isoformat()
+            return x
+
+        out_events = []
+        for e in day_events:
+            out_events.append({
+                **{k: v for k, v in e.items() if k not in ("dtstart", "dtend")},
+                "dtstart": ser(e.get("dtstart")),
+                "dtend": ser(e.get("dtend")),
+            })
+
+        print(json.dumps({"success": True, "calendar": target, "date": args.date, "tz": args.tz, "events": out_events}, ensure_ascii=False))
+    else:
+        if not day_events:
+            print(f"No events found on {args.date} in calendar '{target.get('name')}'.")
+        else:
+            print(f"Events on {args.date} in '{target.get('name')}':")
+            for e in day_events:
+                ds = e.get('dtstart')
+                de = e.get('dtend')
+                if isinstance(ds, dt.date) and not isinstance(ds, dt.datetime):
+                    print(f"- All day: {e.get('summary')}")
+                else:
+                    dbl = " **DOUBLE BOOKED**" if e.get("double_booked") else ""
+                    end_s = de.strftime('%H:%M') if isinstance(de, dt.datetime) else ""
+                    print(f"- {ds.strftime('%H:%M')}–{end_s}: {e.get('summary')}{dbl}")
+
+
+if __name__ == "__main__":
+    main()

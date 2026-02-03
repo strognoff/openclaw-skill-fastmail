@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Create a calendar event in Fastmail via CalDAV.
+
+Usage:
+  fastmail_caldav_event_create --start "2026-02-03T10:00" --end "2026-02-03T10:30" \
+    --summary "Test" [--description "..."] [--location "..."] [--attendee a@b.com --attendee c@d.com] [--json]
+
+Notes:
+- Uses UTC times (Z) in the ICS for simplicity.
+- Attempts CalDAV discovery and writes into the first calendar collection found.
+
+Reads credentials from ~/.config/fastmail/credentials.json
+"""
+
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import uuid
+import urllib.request
+from urllib.parse import urljoin
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+NS = {
+    "d": "DAV:",
+    "c": "urn:ietf:params:xml:ns:caldav",
+}
+
+
+def _load_creds():
+    p = Path.home() / ".config" / "fastmail" / "credentials.json"
+    return json.loads(p.read_text())
+
+
+def _basic_auth_header(user: str, pw: str) -> str:
+    token = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
+
+
+def _request(method: str, url: str, headers=None, body: bytes | None = None):
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, r.getheaders(), r.read()
+
+
+def _propfind(url: str, auth: str, depth: str, xml_body: str):
+    headers = {
+        "Authorization": auth,
+        "Depth": depth,
+        "Content-Type": "application/xml; charset=utf-8",
+    }
+    status, _, data = _request("PROPFIND", url, headers=headers, body=xml_body.encode("utf-8"))
+    if status not in (207, 200):
+        raise RuntimeError(f"PROPFIND failed ({status})")
+    return ET.fromstring(data)
+
+
+def _get_first_href(root, xpath):
+    el = root.find(xpath, NS)
+    if el is None:
+        return None
+    # sometimes <d:href> nested
+    href = el.find("d:href", NS) if el.tag != f"{{{NS['d']}}}href" else el
+    return href.text if href is not None else el.text
+
+
+def _discover_calendar_collection(caldav_url: str, auth: str):
+    # 1) current-user-principal
+    body = """<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:current-user-principal />
+  </d:prop>
+</d:propfind>"""
+    r1 = _propfind(caldav_url, auth, "0", body)
+    principal = None
+    # scan all responses for current-user-principal href
+    for resp in r1.findall("d:response", NS):
+        href = resp.find("d:propstat/d:prop/d:current-user-principal/d:href", NS)
+        if href is not None and href.text:
+            principal = href.text
+            break
+    if not principal:
+        # fallback: try treating caldav_url as principal
+        principal = "/"
+
+    # normalize principal URL
+    principal_url = principal if principal.startswith("http") else urljoin(caldav_url, principal)
+
+    # 2) calendar-home-set
+    body = """<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <c:calendar-home-set />
+  </d:prop>
+</d:propfind>"""
+    r2 = _propfind(principal_url, auth, "0", body)
+    home = None
+    for resp in r2.findall("d:response", NS):
+        href = resp.find("d:propstat/d:prop/c:calendar-home-set/d:href", NS)
+        if href is not None and href.text:
+            home = href.text
+            break
+    if not home:
+        raise RuntimeError("Could not discover calendar-home-set")
+
+    home_url = home if home.startswith("http") else urljoin(caldav_url, home)
+
+    # 3) list calendars under home
+    body = """<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <d:displayname />
+    <d:resourcetype />
+  </d:prop>
+</d:propfind>"""
+    r3 = _propfind(home_url, auth, "1", body)
+
+    for resp in r3.findall("d:response", NS):
+        href = resp.find("d:href", NS)
+        rtype = resp.find("d:propstat/d:prop/d:resourcetype", NS)
+        if href is None or rtype is None:
+            continue
+        is_cal = rtype.find("c:calendar", NS) is not None
+        if not is_cal:
+            continue
+        h = href.text
+        if not h:
+            continue
+        return h if h.startswith("http") else urljoin(caldav_url, h)
+
+    raise RuntimeError("No calendar collection found")
+
+
+def _to_utc_z(dt_str: str) -> dt.datetime:
+    # Accept "YYYY-MM-DDTHH:MM" or with seconds, optional timezone offset.
+    x = dt.datetime.fromisoformat(dt_str)
+    if x.tzinfo is None:
+        # assume Europe/London local time; convert using system TZ is messy without zoneinfo mapping.
+        # We'll assume it's already local wall time and treat as UTC for simplicity.
+        # (If you care, pass an explicit offset like 2026-02-03T10:00+00:00)
+        return x.replace(tzinfo=dt.timezone.utc)
+    return x.astimezone(dt.timezone.utc)
+
+
+def _ics(summary: str, start_utc: dt.datetime, end_utc: dt.datetime, description=None, location=None, attendees=None, organizer_email=None):
+    uid = str(uuid.uuid4())
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def fmt(d: dt.datetime):
+        return d.strftime("%Y%m%dT%H%M%SZ")
+
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//OpenClaw//Fastmail CalDAV//EN",
+        "CALSCALE:GREGORIAN",
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{fmt(now)}",
+        f"DTSTART:{fmt(start_utc)}",
+        f"DTEND:{fmt(end_utc)}",
+        f"SUMMARY:{summary}",
+    ]
+
+    if description:
+        lines.append("DESCRIPTION:" + description.replace("\n", "\\n"))
+    if location:
+        lines.append("LOCATION:" + location)
+
+    if organizer_email:
+        lines.append(f"ORGANIZER:mailto:{organizer_email}")
+
+    if attendees:
+        for a in attendees:
+            # minimal attendee field
+            lines.append(f"ATTENDEE;CN={a};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{a}")
+
+    lines += ["END:VEVENT", "END:VCALENDAR", ""]
+    return uid, "\r\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start", required=True)
+    ap.add_argument("--end", required=True)
+    ap.add_argument("--summary", required=True)
+    ap.add_argument("--description")
+    ap.add_argument("--location")
+    ap.add_argument("--attendee", action="append")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    c = _load_creds()
+    user = c["email"]
+    pw = c["app_password"]
+    caldav_url = c.get("caldav_url", "https://caldav.fastmail.com/")
+
+    auth = _basic_auth_header(user, pw)
+
+    start_utc = _to_utc_z(args.start)
+    end_utc = _to_utc_z(args.end)
+
+    cal_url = _discover_calendar_collection(caldav_url, auth)
+    uid, ics = _ics(
+        args.summary,
+        start_utc,
+        end_utc,
+        description=args.description,
+        location=args.location,
+        attendees=args.attendee,
+        organizer_email=user,
+    )
+
+    event_url = cal_url.rstrip("/") + f"/{uid}.ics"
+    headers = {
+        "Authorization": auth,
+        "Content-Type": "text/calendar; charset=utf-8",
+    }
+    status, _, _ = _request("PUT", event_url, headers=headers, body=ics.encode("utf-8"))
+    ok = status in (200, 201, 204)
+    if not ok:
+        raise RuntimeError(f"PUT failed ({status})")
+
+    if args.json:
+        print(json.dumps({"success": True, "calendar": cal_url, "event_url": event_url, "uid": uid}, ensure_ascii=False))
+    else:
+        print(f"Created event: {event_url}")
+
+
+if __name__ == "__main__":
+    main()

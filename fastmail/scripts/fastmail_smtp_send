@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Send an email via Fastmail SMTP.
+
+Usage:
+  fastmail_smtp_send --to you@example.com --subject "Hi" --body "..." [--cc ...] [--bcc ...] [--from NAME <addr>]
+
+Reads credentials from ~/.config/fastmail/credentials.json
+"""
+
+import argparse
+import json
+import smtplib
+from email.message import EmailMessage
+from pathlib import Path
+
+
+def _load_creds():
+    p = Path.home() / ".config" / "fastmail" / "credentials.json"
+    return json.loads(p.read_text())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--to", required=True, action="append")
+    ap.add_argument("--cc", action="append")
+    ap.add_argument("--bcc", action="append")
+    ap.add_argument("--subject", required=True)
+    ap.add_argument("--body", required=True)
+    ap.add_argument("--from", dest="from_", default=None)
+    args = ap.parse_args()
+
+    c = _load_creds()
+    host = c.get("smtp_host", "smtp.fastmail.com")
+    port = int(c.get("smtp_port", 587))
+    user = c["email"]
+    pw = c["app_password"]
+
+    msg = EmailMessage()
+    msg["Subject"] = args.subject
+    msg["To"] = ", ".join(args.to)
+    if args.cc:
+        msg["Cc"] = ", ".join(args.cc)
+    if args.from_:
+        msg["From"] = args.from_
+    else:
+        msg["From"] = user
+    msg.set_content(args.body)
+
+    rcpts = list(args.to) + (args.cc or []) + (args.bcc or [])
+
+    with smtplib.SMTP(host, port, timeout=30) as s:
+        s.ehlo()
+        s.starttls()
+        s.ehlo()
+        s.login(user, pw)
+        s.send_message(msg, from_addr=msg["From"], to_addrs=rcpts)
+
+    print(json.dumps({"success": True, "sent": True, "to": rcpts}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
